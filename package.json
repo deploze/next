@@ -1,0 +1,74 @@
+{
+  "name": "@deploze/next",
+  "version": "0.1.0",
+  "description": "Deploze ingestion SDK — per-route request stats for deploy health verdicts. Aggregates in-memory, flushes tiny payloads, never blocks a request.",
+  "license": "MIT",
+  "author": "Deploze",
+  "homepage": "https://deploze.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deploze/next.git"
+  },
+  "bugs": {
+    "url": "https://github.com/deploze/next/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js",
+      "require": "./dist/core/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "postinstall.cjs",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts src/core/index.ts --format esm,cjs --dts --clean",
+    "postinstall": "node ./postinstall.cjs",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run test:run && npm run build"
+  },
+  "dependencies": {
+    "@vercel/otel": ">=1.10.0 <3.0.0"
+  },
+  "peerDependencies": {
+    "next": ">=14"
+  },
+  "peerDependenciesMeta": {
+    "next": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "tsup": "^8.0.0",
+    "typescript": "^5",
+    "vitest": "^4.0.18"
+  },
+  "keywords": [
+    "deploy",
+    "monitoring",
+    "observability",
+    "nextjs",
+    "deploze"
+  ]
+}
