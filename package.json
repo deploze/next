@@ -1,6 +1,6 @@
 {
   "name": "@deploze/next",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Deploze ingestion SDK — per-route request stats for deploy health verdicts. Aggregates in-memory, flushes tiny payloads, never blocks a request.",
   "license": "MIT",
   "author": "Deploze",

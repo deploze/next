@@ -21,7 +21,7 @@ import {
 export type { IngestPayload, RemoteConfig, SendResult } from './protocol';
 
 /** Installed @deploze/next version — bump alongside package.json on release. */
-const SDK_VERSION = '0.1.0';
+const SDK_VERSION = '0.1.1';
 
 export interface TransportOptions {
   endpoint: string;
@@ -91,7 +91,19 @@ export async function send(payload: IngestPayload, options: TransportOptions): P
 
     clearTimeout(timer);
 
-    if (!res.ok) return { ok: false };
+    if (!res.ok) {
+      // Re-send only what the server refused without storing it: the rate
+      // limit (429), and a failed write or an unavailable function (500,
+      // 503). A 502 or 504 can come after the rows were written, and the
+      // server adds counts, so re-sending those would count them twice.
+      const retryable = res.status === 429 || res.status === 500 || res.status === 503;
+      const retryAfter = Number(res.headers?.get?.('retry-after'));
+      return {
+        ok: false,
+        retryable,
+        ...(retryable && Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfterSeconds: retryAfter } : {}),
+      };
+    }
 
     let config: RemoteConfig | undefined;
     try {

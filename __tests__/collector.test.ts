@@ -231,3 +231,161 @@ describe('createCollector', () => {
     expect(calls[1].stats[0].path).toBe('/api/b');
   });
 });
+
+describe('flush pacing and refused payloads', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-05T12:00:30Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function respond(...statuses: (number | 'network' | { status: number; retryAfter: string })[]) {
+    const calls: IngestPayload[] = [];
+    const queue = [...statuses];
+    const impl = vi.fn(async (_url: unknown, init?: { body?: unknown }) => {
+      calls.push(JSON.parse(String(init?.body)));
+      const next = queue.length > 1 ? queue.shift()! : queue[0];
+      if (next === 'network') throw new TypeError('fetch failed');
+      const status = typeof next === 'number' ? next : next.status;
+      const retryAfter = typeof next === 'number' ? null : next.retryAfter;
+      return {
+        ok: status < 400,
+        status,
+        headers: { get: (h: string) => (h.toLowerCase() === 'retry-after' ? retryAfter : null) },
+        async json() {
+          return {};
+        },
+      } as unknown as Response;
+    });
+    return { impl: impl as unknown as typeof fetch, calls };
+  }
+
+  it('sends at most once per interval however many requests ask', async () => {
+    const { impl, calls } = respond(200);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+
+    // The first flush of an instance goes out at once.
+    c.record({ path: '/a', status: 200 });
+    expect(c.isFlushDue()).toBe(true);
+    await c.flushIfDue();
+    expect(calls).toHaveLength(1);
+
+    // 100 requests over the next 20 seconds: none sends.
+    for (let i = 0; i < 100; i++) {
+      vi.advanceTimersByTime(200);
+      c.record({ path: '/a', status: 200 });
+      await c.flushIfDue();
+    }
+    expect(calls).toHaveLength(1);
+
+    // Once the interval has passed, one flush carries all of them.
+    vi.advanceTimersByTime(10_000);
+    await c.flushIfDue();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].stats.reduce((n, s) => n + s.total_requests, 0)).toBe(100);
+  });
+
+  it('keeps a payload the server refused (429) and sends it with the next flush', async () => {
+    const { impl, calls } = respond(429, 200);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+
+    c.record({ path: '/a', status: 200, durationMs: 10 });
+    c.record({ path: '/a', status: 500, durationMs: 30, errorMessage: 'boom' });
+    await c.flushIfDue();
+    expect(calls).toHaveLength(1);
+    expect(c.pendingBucketCount()).toBe(1);
+
+    c.record({ path: '/a', status: 200, durationMs: 20 });
+    vi.advanceTimersByTime(29_000);
+    expect(c.isFlushDue()).toBe(false); // backing off
+    vi.advanceTimersByTime(1_000);
+    await c.flushIfDue();
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1].stats).toEqual([
+      expect.objectContaining({ path: '/a', total_requests: 3, error_count: 1, avg_latency_ms: 20 }),
+    ]);
+    expect(calls[1].errors).toEqual([expect.objectContaining({ count: 1 })]);
+    expect(c.pendingBucketCount()).toBe(0);
+  });
+
+  it('waits as long as Retry-After says when that is longer than the interval', async () => {
+    const { impl, calls } = respond({ status: 503, retryAfter: '120' }, 200);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+    c.record({ path: '/a', status: 200 });
+    await c.flushIfDue();
+    vi.advanceTimersByTime(60_000);
+    await c.flushIfDue();
+    expect(calls).toHaveLength(1);
+    vi.advanceTimersByTime(60_000);
+    await c.flushIfDue();
+    expect(calls).toHaveLength(2);
+  });
+
+  it('drops a payload lost to a network error, which the server may have stored', async () => {
+    const { impl, calls } = respond('network', 200);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+    c.record({ path: '/a', status: 200 });
+    await c.flushIfDue();
+    expect(calls).toHaveLength(1);
+    expect(c.pendingBucketCount()).toBe(0);
+  });
+
+  it('drops refused buckets older than 15 minutes instead of retrying them for ever', async () => {
+    const { impl, calls } = respond(429);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+    c.record({ path: '/old', status: 200 });
+    for (let i = 0; i < 40; i++) {
+      vi.advanceTimersByTime(30_000);
+      await c.flushIfDue();
+    }
+    // Sent while young enough to keep; then dropped.
+    expect(calls.length).toBeGreaterThan(1);
+    expect(c.pendingBucketCount()).toBe(0);
+  });
+
+  it.each([400, 401, 413, 502, 504])('drops a payload answered with %i', async (status) => {
+    const { impl, calls } = respond(status, 200);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+    c.record({ path: '/a', status: 200 });
+    await c.flushIfDue();
+    expect(calls).toHaveLength(1);
+    expect(c.pendingBucketCount()).toBe(0);
+    // No back-off either: the next flush is due after one interval.
+    c.record({ path: '/b', status: 200 });
+    vi.advanceTimersByTime(30_000);
+    await c.flushIfDue();
+    expect(calls[1].stats.map((s) => s.path)).toEqual(['/b']);
+  });
+
+  it('flush() still sends at once (shutdown), whatever the interval', async () => {
+    const { impl, calls } = respond(200);
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl: impl, flushIntervalMs: 30_000 });
+    c.record({ path: '/a', status: 200 });
+    await c.flush();
+    c.record({ path: '/a', status: 200 });
+    await c.flush();
+    expect(calls).toHaveLength(2);
+  });
+});
+
+describe('User-Agent', () => {
+  it('names the version in package.json, so the server sees which release runs', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    let userAgent: string | undefined;
+    const fetchImpl = vi.fn(async (_url: unknown, init?: { headers?: Record<string, string> }) => {
+      userAgent = init?.headers?.['User-Agent'];
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const c = createCollector({ apiKey: 'dpi_test', autoFlush: false, fetchImpl });
+    c.record({ path: '/a', status: 200 });
+    await c.flush();
+    expect(userAgent).toBe(`@deploze/next/${version}`);
+  });
+});

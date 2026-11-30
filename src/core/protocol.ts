@@ -57,4 +57,12 @@ export interface IngestResponse {
 export interface SendResult {
   ok: boolean;
   config?: RemoteConfig;
+  /**
+   * The server answered and did not store the payload (429, or a 5xx), so it
+   * can be sent again without being counted twice. Never set for a network
+   * error or timeout: the server may have stored it.
+   */
+  retryable?: boolean;
+  /** Seconds the server asked to wait (Retry-After), when it said. */
+  retryAfterSeconds?: number;
 }

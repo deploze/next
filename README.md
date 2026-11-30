@@ -29,6 +29,14 @@ That's it. Next.js emits a span for every request, and Deploze records request c
 
 > **Local dev is skipped by default.** If `NODE_ENV=development` (e.g. `next dev`), the collector is a no-op even with an ingest key set — this avoids local traffic getting attributed to whatever deploy is currently monitored in production. Set `DEPLOZE_ENABLE_DEV=1` to force it on for local testing.
 
+## Which commit is running
+
+The SDK tells Deploze which commit the running build came from, so traffic from an old instance isn't judged as the new deploy, and, on hosts Deploze can't ask for deploy status (Railway, Render, Fly, your own server), so monitoring starts when the new build first reports in. On Vercel this works with no setup. On other hosts, set `DEPLOZE_GIT_SHA` to the commit at build or deploy time, e.g. from `$GITHUB_SHA` or `$CI_COMMIT_SHA` (otherwise the SDK reads `.git` at install, which CI caches and Docker builds often get wrong):
+
+```bash
+DEPLOZE_GIT_SHA=$GITHUB_SHA
+```
+
 ## Fallbacks (when you can't run OpenTelemetry)
 
 **Error-only** — captures failures but not request volume or latency:
@@ -60,7 +68,7 @@ Not sent: query strings, headers, cookies, bodies, IP addresses, or anything ide
 
 ## Health checks
 
-Separately from the SDK, Deploze requests the pages changed in each deploy to confirm they load. Those requests use the user agent `Deploze-SyntheticMonitor/1.0`; the SDK recognises it and leaves them out of your metrics. If you run a firewall or bot protection, allow that user agent.
+Separately from the SDK, Deploze requests the pages changed in each deploy to confirm they load. Those requests use the user agent `Deploze-SyntheticMonitor/1.0`. Handlers wrapped with `withDeploze()` leave them out of your metrics. Automatic capture (`registerDeploze()`) can't: Next.js doesn't pass the user agent to it, so they are recorded like any request, and Deploze subtracts the requests it sent itself before treating your traffic as visitors. If you run a firewall or bot protection, allow that user agent.
 
 Dynamic routes (`/blog/[slug]`) are checked through a URL from your site's `/sitemap.xml` — never through paths the SDK observed. See [Get your pages covered by health checks](https://app.deploze.com/docs/guides#health-checks).
 

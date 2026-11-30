@@ -16,7 +16,7 @@ Wire contract for `POST /api/ingest`. Any Deploze SDK — JavaScript today, Pyth
 
 - **Fire-and-forget.** Network errors, timeouts, and non-2xx responses MUST be swallowed. A monitoring SDK must never crash the host app.
 - **Timeout.** Bound each flush attempt to ~3 seconds; abort and drop on expiry.
-- **No retries.** On failure, drop the payload. The next flush carries fresh data. Losing one flush window is acceptable by design — bounded memory beats completeness.
+- **Retry only what was refused.** A `429`, `500` or `503` means the server stored nothing: keep the payload, merge it into the next flush, and wait at least one flush interval, or `Retry-After` seconds when that is longer. Drop kept buckets older than 15 minutes. Any other failure (network error, timeout, other status) drops the payload: the server may have stored it, and it adds counts, so a re-send would count it twice.
 - **Keepalive.** Prefer `keepalive: true` (or the language equivalent) so the request can outlive a short-lived serverless invocation.
 
 ## Headers
@@ -93,7 +93,7 @@ SDKs SHOULD pre-aggregate so payload size scales with the number of active route
 2. Keep counters: `total_requests`, `error_count` (5xx), `client_error_count` (4xx).
 3. Latency: running sum + count for avg; a reservoir of ≤200 samples for p95.
 4. Cap at **200** distinct buckets and **10** deduplicated error samples per flush; drop excess rather than grow unbounded.
-5. Flush every **~30 seconds** (or sooner via a request-lifecycle hook on serverless).
+5. Flush every **~30 seconds**, and **at most once per interval**. On serverless, where the timer may not run, flush from a request-lifecycle hook, but only when a flush is due: one flush per request would hit the rate limit on any real traffic. The first flush of a new instance may go out at once.
 
 These caps are the SDK defaults. The server may override them via remote config (below).
 
@@ -162,7 +162,7 @@ Today these echo the server's static caps. Per-repository overrides can be added
 
 ## Attribution
 
-The server attributes rows to the repository's active deploy when one is in `analyzing` or `extended_monitoring`; otherwise rows are ambient (`deploy_id = null`) and feed pre-deploy baselines. Clients do not choose attribution.
+The server attributes rows to the repository's active deploy when one is in `analyzing` or `extended_monitoring`; otherwise rows are ambient (`deploy_id = null`). A deploy's pre-deploy baseline reads both: every row before it went live that is not attributed to it. Clients do not choose attribution.
 
 That default is time-based (whichever deploy is currently "active" gets the traffic). When the client sends `X-Deploze-Git-Sha` (below), the commit decides instead:
 

@@ -21,15 +21,20 @@ export function getCollector(): Collector {
  * On serverless, the interval timer may never fire before the instance is
  * frozen — piggyback a deferred flush on request lifecycles when Next's
  * `after()` is available (Next 15+); otherwise rely on the interval.
+ *
+ * Only when a flush is due (once per flush interval): called on every
+ * request, an unthrottled flush would send one ingest request per request
+ * and run into the server's rate limit on any real traffic.
  */
 export function scheduleFlush(): void {
+  if (!getCollector().isFlushDue()) return;
   // Dynamic specifier keeps TS from requiring next as a dependency —
   // next is an optional peer; absence is handled by the catch.
   const specifier = 'next/server';
   void import(/* @vite-ignore */ specifier)
     .then((mod: { after?: (task: () => Promise<void>) => void }) => {
       if (typeof mod.after === 'function') {
-        mod.after(() => getCollector().flush());
+        mod.after(() => getCollector().flushIfDue());
       }
     })
     .catch(() => {

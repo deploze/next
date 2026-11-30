@@ -9,6 +9,12 @@
  *  - 200 distinct (minute, path) buckets per flush — cardinality guard
  *  - 10 deduplicated error samples per flush
  *  - 200 latency samples per bucket (reservoir sampling for p95)
+ *
+ * Flushing: at most once per flush interval (flushIfDue), however many
+ * requests ask — the server allows 30 ingest requests a minute per
+ * repository, across all instances. A payload the server refused without
+ * storing (429, 500, 503) goes back into memory for the next flush; buckets older
+ * than MAX_REQUEUE_AGE_MS are dropped instead.
  */
 
 import { normalizePathPattern, normalizeErrorSignature } from './normalize';
@@ -19,6 +25,7 @@ const DEFAULT_MAX_BUCKETS = 200;
 const DEFAULT_MAX_ERROR_SAMPLES = 10;
 const RESERVOIR_SIZE = 200;
 const DEFAULT_FLUSH_INTERVAL_MS = 30_000;
+const MAX_REQUEUE_AGE_MS = 15 * 60_000;
 const DEFAULT_ENDPOINT = 'https://app.deploze.com/api/ingest';
 
 export interface CollectorOptions {
@@ -61,7 +68,12 @@ interface ErrorSample {
 
 export interface Collector {
   record(input: RecordInput): void;
+  /** Send now, whatever the interval (shutdown, forceFlush). */
   flush(): Promise<void>;
+  /** Whether a flush is due: an interval has passed and no back-off holds it. */
+  isFlushDue(): boolean;
+  /** Flush if one is due; otherwise leave the data for a later flush. */
+  flushIfDue(): Promise<void>;
   stop(): void;
   /** Test/debug introspection */
   pendingBucketCount(): number;
@@ -88,6 +100,11 @@ export function createCollector(options: CollectorOptions = {}): Collector {
   const errorSamples = new Map<string, ErrorSample>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let flushing = false;
+  // When the last flush started, and the earliest the next may (back-off).
+  // None yet: an instance's first flush is due at once, since a short-lived
+  // serverless instance may never live a whole interval.
+  let lastFlushAt = Number.NEGATIVE_INFINITY;
+  let notBefore = 0;
 
   // `next dev` sets NODE_ENV=development; skip ingestion there by default so
   // local dev traffic doesn't get attributed to whatever deploy is currently
@@ -103,6 +120,8 @@ export function createCollector(options: CollectorOptions = {}): Collector {
     return {
       record() {},
       async flush() {},
+      isFlushDue: () => false,
+      async flushIfDue() {},
       stop() {},
       pendingBucketCount: () => 0,
     };
@@ -121,7 +140,7 @@ export function createCollector(options: CollectorOptions = {}): Collector {
       timer = null;
     }
     timer = setInterval(() => {
-      void flush();
+      void flushIfDue();
     }, intervalMs);
     // Don't hold the process open for the flush timer
     if (typeof timer === 'object' && 'unref' in timer) {
@@ -210,9 +229,48 @@ export function createCollector(options: CollectorOptions = {}): Collector {
     }
   }
 
+  function isFlushDue(): boolean {
+    if (flushing || (buckets.size === 0 && errorSamples.size === 0)) return false;
+    const t = now();
+    // A little slack so the interval timer, firing on the interval, is due.
+    return t >= notBefore && t - lastFlushAt >= flushIntervalMs - 1000;
+  }
+
+  async function flushIfDue(): Promise<void> {
+    if (isFlushDue()) await flush();
+  }
+
+  /** Put a refused payload's buckets back, merged with what came in since. */
+  function requeue(statRows: Bucket[], errorRows: ErrorSample[]): void {
+    const oldest = now() - MAX_REQUEUE_AGE_MS;
+    for (const b of statRows) {
+      if (new Date(b.minute).getTime() < oldest) continue;
+      const key = `${b.minute}|${b.path}`;
+      const current = buckets.get(key);
+      if (!current) {
+        if (buckets.size < maxBuckets) buckets.set(key, b);
+        continue;
+      }
+      current.count += b.count;
+      current.e5xx += b.e5xx;
+      current.e4xx += b.e4xx;
+      current.latencySum += b.latencySum;
+      current.latencyCount += b.latencyCount;
+      current.seen += b.seen;
+      current.reservoir = [...current.reservoir, ...b.reservoir].slice(0, RESERVOIR_SIZE);
+    }
+    for (const e of errorRows) {
+      const key = `${e.path}|${e.pattern}`;
+      const current = errorSamples.get(key);
+      if (current) current.count += e.count;
+      else if (errorSamples.size < maxErrorSamples) errorSamples.set(key, e);
+    }
+  }
+
   async function flush(): Promise<void> {
     if (flushing || (buckets.size === 0 && errorSamples.size === 0)) return;
     flushing = true;
+    lastFlushAt = now();
 
     try {
       // Snapshot + clear before the await so records during the flush
@@ -243,10 +301,15 @@ export function createCollector(options: CollectorOptions = {}): Collector {
       };
 
       const result = await send(payload, transport);
-      // Failed sends drop the payload by design — bounded memory over completeness.
       if (result.ok) {
         applyConfig(result.config);
+      } else if (result.retryable) {
+        // Not stored: keep it for the next flush, and back off.
+        requeue(statRows, errorRows);
+        notBefore = now() + Math.max(flushIntervalMs, (result.retryAfterSeconds ?? 0) * 1000);
       }
+      // Any other failure (network, timeout, other status) drops the payload: the server
+      // may have stored it, and sending it again would count it twice.
     } finally {
       flushing = false;
     }
@@ -261,7 +324,7 @@ export function createCollector(options: CollectorOptions = {}): Collector {
 
   startTimer(flushIntervalMs);
 
-  return { record, flush, stop, pendingBucketCount: () => buckets.size };
+  return { record, flush, isFlushDue, flushIfDue, stop, pendingBucketCount: () => buckets.size };
 }
 
 function getEnv(name: string): string | undefined {
